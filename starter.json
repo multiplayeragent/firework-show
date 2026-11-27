@@ -1,0 +1,20 @@
+{
+  "name": "Firework Show",
+  "genre": "kids",
+  "dim": "2D",
+  "mode": "Drop-in",
+  "players": "1–8",
+  "hook": "Tap the night sky to set off fireworks that wake the stars.",
+  "how": "Your child taps the sky to launch a firework or drags for a sparkler trail; every burst wakes a sleepy star, and when the star picture is finished it comes alive with a grand finale. No reading needed, nothing to lose.",
+  "controls": "Tap or drag with one finger (or several); the mouse works too",
+  "uses": [
+    ["Bots", "Animal buddies on the hill launch a firework now and then and leave the stars to your child."],
+    ["Live sync", "You see each other's animal and every firework, in your colours, at once."],
+    ["Host-run rounds", "One player's browser keeps the star picture; if it leaves, the next takes over with the same stars awake."]
+  ],
+  "ideas": [
+    "Make the star pictures dinosaurs instead",
+    "Add purple sparkles, my child's favourite colour",
+    "Make the grand finale last longer, with a drum roll"
+  ]
+}

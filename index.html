@@ -1,0 +1,1117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Firework Show</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; background: #2a44a0; -webkit-tap-highlight-color: transparent; }
+  body { font: 12px/1.3 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #dfe6ff; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  canvas { display: block; width: 100vw; height: 100vh; height: 100dvh; touch-action: none; }
+  #net { position: fixed; right: max(10px, env(safe-area-inset-right)); bottom: max(4px, env(safe-area-inset-bottom)); font-size: 11px; opacity: .5; pointer-events: none; }
+  #mute { position: fixed; left: max(10px, env(safe-area-inset-left)); top: max(10px, env(safe-area-inset-top)); width: 52px; height: 52px; padding: 0; border-radius: 50%;
+          border: 2px solid #ffffff55; background: #ffffff26; font-size: 24px; line-height: 1; touch-action: none; }
+  #mute[hidden] { display: none; }
+</style>
+<script src="https://cdn.multiplayeragent.com/sdk/mp.global.js"></script>
+</head>
+<body>
+<canvas id="game"></canvas>
+<button id="mute" aria-label="Sound on or off">🔊</button>
+<div id="net">Connecting…</div>
+<script>
+/* ═══ FIREWORK SHOW · a Multiplayer Agent starter (for ages 2 to 5) ═══════════════════
+ * Tap the night sky: a rocket whooshes up and bursts where you tapped. Drag for a sparkler
+ * trail. Every burst wakes a sleeping star; when the picture's stars are all awake it comes
+ * alive and a grand finale goes off. Then a new picture. No reading, no losing, endless.
+ *
+ * WHERE THINGS ARE (search for the "── " headers):
+ *   CONFIG ........ every number worth tuning: sizes, rates, buddies, timings
+ *   PICTURES ...... the star pictures (bear, sailboat, kite, fish, butterfly, crown) as data
+ *   CONNECTION .... MP_CONNECT, joining, the offline room, who is host
+ *   THE SKY (HOST)  the `sky` field: picture, awake stars, finale. Only the host writes it.
+ *   BUDDIES (HOST)  animal helpers on the hill that launch rockets now and then
+ *   FIREWORKS ..... rockets, burst shapes, particles, the `fw` batching
+ *   MY VIEW ....... what this screen shows of the sky (optimistic wakes, finale, drift)
+ *   SOUND ......... soft WebAudio whoosh/pom, pentatonic notes, chimes, the finale tune
+ *   DRAW .......... sky, moon, stars, fireworks, lake, hill, town, animals, the hand hint
+ *   INPUT ......... every finger on its own (pointer events), the mute button
+ *   ATTRACT ....... the autopilot for the preview video
+ *
+ * HOW THE MULTIPLAYER WORKS (a relay room: no server code):
+ *   - Each player writes its OWN entity: `c` (colour/animal, 0-7), `hb` (heartbeat, once a
+ *     second) and `p` (its finger in the virtual sky box, ~10 times a second) so everyone
+ *     sees each other's animal buddy holding a sparkler.
+ *   - Fireworks are effects, so they travel as events: `fw` {k: picture id, b: [[x, y, seed,
+ *     kind, colour, buddy]...]}, batched, at most 8 a second per client. Your own rocket goes
+ *     up on your screen at once; every other screen launches the same rocket (same place, same
+ *     seeded shape, same colours).
+ *   - The HOST is the lowest sessionId among live players (heartbeat seen in the last 3s).
+ *     Only the host writes the shared `sky` {id, v, p, a, n, fin}: the picture, which stars are
+ *     awake ("*"), a counter, and the finale timestamp. When any rocket bursts on the host's
+ *     screen it decides which star that wakes (stale picture ids are ignored). A screen that
+ *     missed an event still shows the right stars, because it draws the `sky` field.
+ *   - The host also runs the buddies (`bud` field: their colours) and sends their rockets.
+ *   - Your own burst wakes its star on your screen at once; if the host's truth disagrees,
+ *     the star softly falls back asleep.
+ *   - ?attract plays offline with buddies and an autopilot (the preview video is recorded from it).
+ *
+ * MADE FOR LITTLE KIDS: no text to read, no losing, no names (it never reads the shared
+ * `mpa-name` other starters use: each player is an animal), no chat, no saves, no leaderboard.
+ */
+
+// ── CONFIG ──────────────────────────────────────────────────────────────────────────
+const CONFIG = {
+  boxW: 1000, boxH: 800,  // the virtual sky box the pictures live in, fitted to any screen
+  flight: 0.8,            // s a rocket climbs before it bursts
+  burstR: 190,            // burst size in box units
+  sparkGap: 30,           // px of finger travel between two sparkler bursts
+  sparkEvery: 60,         // ms, fastest sparkler bursts from one finger
+  maxParticles: 1200,     // live particles at most; the oldest go first
+  maxRockets: 40,         // rockets in flight at most; the oldest bursts early
+  sendEvery: 125,         // ms between `fw` messages (8 a second at most)
+  maxPerMsg: 36,          // bursts in one message (~1,100 chars, under the 2048 limit)
+  pointerEvery: 100,      // ms between finger publishes (10 a second)
+  restAfter: 3000,        // ms without a touch before your animal goes back to the hill
+  wakeDist: 210,          // box units: a rocket wakes the nearest sleeping star this close
+  sparkWakeDist: 80,      // a sparkler wakes a star only right over it
+  wakeEvery: 3,           // every 3rd rocket that woke nothing wakes the sleeping star nearest to it
+  hintAfter: 2,           // my rockets that woke nothing before the next star glows and bounces
+  hintIdle: 6,            // s without a touch before the hand shows again
+  finaleMs: 4200,         // the grand finale (the picture comes alive)
+  driftMs: 1500,          // then the picture drifts away
+  appearMs: 1000,         // a new sleeping picture fades in
+  buddies: [2, 1, 1, 0],  // buddies on the hill with 1, 2, 3, 4+ people
+  buddyEvery: [3, 5],     // s between one buddy's rockets
+  buddyWait: 5,           // s the buddies leave the stars alone after a person's rocket
+  buddyAimErr: 300,       // box units of aim error (about half their rockets wake a star)
+  attractBuddyEvery: [0.4, 0.8], // ?attract: lively buddies
+  speak: true,            // say the picture's name when it is finished (speechSynthesis)
+  volume: 0.22,           // master gain (0.25 at most)
+  soundsPerSec: 8,        // burst sounds per second at most (many fingers stay gentle)
+};
+// Players and buddies are animals; colour and animal always go together (a second cue).
+const ANIMALS = [
+  { name: "Red Fox", col: "#ff6b6b", kind: "fox" },
+  { name: "Orange Cat", col: "#ffa448", kind: "cat" },
+  { name: "Yellow Chick", col: "#ffd93d", kind: "chick" },
+  { name: "Green Frog", col: "#6ee06e", kind: "frog" },
+  { name: "Blue Bunny", col: "#5cc8ff", kind: "bunny" },
+  { name: "Purple Owl", col: "#c08cff", kind: "owl" },
+  { name: "Pink Pig", col: "#ff8fd0", kind: "pig" },
+  { name: "White Bear", col: "#f4f6ff", kind: "bear" },
+];
+const BUDDY_ORDER = [4, 3, 6, 2, 5, 1, 7, 0]; // buddies take colours from this end; people from 0 up
+const SHAPES = ["ring", "chrysanthemum", "willow", "heart", "star", "smiley", "spiral"];
+const PENT = [261.63, 293.66, 329.63, 392.0, 440.0]; // C major pentatonic: anything together sounds nice
+const note = (i) => PENT[((i % 5) + 5) % 5] * Math.pow(2, Math.floor(i / 5));
+
+// ── PICTURES ────────────────────────────────────────────────────────────────────────
+// Points are in the 1000 x 800 box; lines join point indexes. `alive` is how it moves when finished.
+const PICTURES = [
+  { name: "bear", say: "A bear!", alive: { kind: "wave", pts: [10], pivot: 6 },
+    pts: [[380, 110], [620, 110], [350, 250], [650, 250], [500, 330], [390, 500], [610, 500], [400, 690], [600, 690], [240, 560], [790, 330], [500, 160]],
+    lines: [[0, 11], [11, 1], [1, 3], [3, 4], [4, 2], [2, 0], [4, 5], [4, 6], [5, 7], [6, 8], [7, 8], [5, 9], [6, 10]] },
+  { name: "sailboat", say: "A sailboat!", alive: { kind: "sail" },
+    pts: [[500, 120], [500, 560], [740, 520], [280, 520], [230, 590], [770, 590], [660, 690], [340, 690], [590, 160]],
+    lines: [[0, 1], [0, 2], [1, 2], [0, 3], [3, 1], [4, 5], [5, 6], [6, 7], [7, 4], [0, 8]] },
+  { name: "kite", say: "A kite!", alive: { kind: "sway", pts: [4, 5, 6] },
+    pts: [[500, 80], [690, 290], [500, 540], [310, 290], [440, 620], [550, 690], [460, 770]],
+    lines: [[0, 1], [1, 2], [2, 3], [3, 0], [0, 2], [1, 3], [2, 4], [4, 5], [5, 6]] },
+  { name: "fish", say: "A fish!", alive: { kind: "swim", pts: [6, 7] },
+    pts: [[220, 400], [410, 270], [600, 290], [720, 400], [600, 510], [410, 530], [870, 280], [870, 520], [330, 370]],
+    lines: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 0], [3, 6], [6, 7], [7, 3]] },
+  { name: "butterfly", say: "A butterfly!", alive: { kind: "flap" },
+    pts: [[500, 230], [500, 590], [240, 130], [200, 400], [290, 650], [760, 130], [800, 400], [710, 650], [430, 110], [570, 110]],
+    lines: [[0, 1], [0, 2], [2, 3], [3, 1], [3, 4], [4, 1], [0, 5], [5, 6], [6, 1], [6, 7], [7, 1], [0, 8], [0, 9]] },
+  { name: "crown", say: "A crown!", alive: { kind: "bounce" },
+    pts: [[260, 620], [740, 620], [230, 260], [370, 450], [500, 180], [630, 450], [770, 260], [500, 530]],
+    lines: [[0, 1], [0, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 1]] },
+];
+
+// ── CONNECTION ──────────────────────────────────────────────────────────────────────
+// The builder fills these in for this game. Downloaded from GitHub? Put your own pk_ key here.
+const MP_CONNECT = {
+  key: 'pk_REPLACE_ME',
+  room: 'firework-show',
+  endpoint: 'wss://live.multiplayeragent.com',
+  apiUrl: 'https://api.multiplayeragent.com',
+};
+const ATTRACT = new URLSearchParams(location.search).has("attract");
+
+/** Same shape as the SDK client, kept in this tab: offline play and ?attract. */
+function localRoom() {
+  const id = "local", state = { entities: { players: { [id]: {} } }, shared: {} }, subs = [];
+  let queued = false;
+  const emit = () => { if (!queued) { queued = true; queueMicrotask(() => { queued = false; subs.forEach((f) => f(state)); }); } };
+  const put = (o, k, v) => { if (typeof k === "object") Object.assign(o, k); else o[k] = v; emit(); };
+  return {
+    sessionId: id, state, offline: true,
+    me: { set: (k, v) => put(state.entities.players[id], k, v) },
+    setShared: (k, v) => put(state.shared, k, v),
+    onState: (f) => { subs.push(f); f(state); }, onJoin() {}, onLeave() {}, on() {}, send() {},
+    onDisconnect() {}, onReconnect() {}, leave: async () => {},
+  };
+}
+
+async function connect() {
+  if (ATTRACT || typeof MP === "undefined") return localRoom();
+  try {
+    const join = MP.join({ ...MP_CONNECT });
+    const mp = await Promise.race([join, new Promise((_, no) => setTimeout(() => no(new Error("timed out")), 10000))]);
+    window.mp = mp; // the builder calls window.mp.leave() when the page closes
+    return mp;
+  } catch (e) {
+    console.warn("Playing offline:", e && e.message);
+    return localRoom();
+  }
+}
+
+const parse = (v, fallback) => { if (typeof v !== "string") return fallback; try { return JSON.parse(v); } catch { return fallback; } };
+const memo = new Map();
+/** A shared JSON field, parsed once per change (read-only: never mutate what this returns). */
+function shared(key, fallback, map = (v) => v) {
+  const raw = S.shared[key], m = memo.get(key);
+  if (m && m.raw === raw) return m.v;
+  const v = map(parse(raw, fallback));
+  memo.set(key, { raw, v });
+  return v;
+}
+let net = null;      // the room client (real or local)
+let S = { entities: { players: {} }, shared: {} }; // latest state
+const seenHb = new Map(); // sessionId -> { hb, at } on OUR clock
+
+/** Players whose heartbeat moved in the last 3s (plus us), sorted by sessionId. */
+function livePlayers() {
+  const now = performance.now(), out = [];
+  for (const [id, p] of Object.entries(S.entities.players || {})) {
+    const s = seenHb.get(id);
+    if (!s || s.hb !== p.hb) seenHb.set(id, { hb: p.hb, at: now });
+    if (id === net.sessionId || now - seenHb.get(id).at < 3000) out.push(id);
+  }
+  return out.sort();
+}
+let frameAt = 0, wokeAt = -1e9; // my loop's last frame, and when it last woke from a stall (a frozen or background tab)
+/** Never while my own loop is stalled, nor for 0.7s after it wakes: the room moved on without me, so the newer state lands first. */
+const isHost = () => livePlayers()[0] === net.sessionId && performance.now() - frameAt < 1000 && performance.now() - wokeAt > 700;
+let amHost = false; // isHost(), worked out once per frame
+
+// ── HELPERS ─────────────────────────────────────────────────────────────────────────
+const $ = (id) => document.getElementById(id);
+const rnd = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = (t) => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+const colIdx = (c) => ((Math.floor(+c) || 0) % 8 + 8) % 8;
+/** Seeded random numbers: every screen builds the same burst and the same next picture. */
+function mulberry32(a) {
+  return function () { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+
+// ── THE SKY (HOST) ──────────────────────────────────────────────────────────────────
+// sky = { id: picture number, v: version (host bumps), p: picture index, a: "..*." awake stars,
+//         n: rockets in a row that woke nothing, fin: Date.now() when the finale began (0 = not yet) }
+const host = { adopted: false, sky: null, dirty: false, lastWrite: 0, buds: [], budRaw: "", lastHumanAt: -1e9 };
+
+function normSky(o) {
+  if (!o || typeof o !== "object") return null;
+  const p = colIdx(o.p) % PICTURES.length, n = PICTURES[p].pts.length;
+  const a = ((typeof o.a === "string" ? o.a : "") + ".".repeat(n)).slice(0, n).replace(/[^*]/g, ".");
+  return { id: Math.floor(+o.id) || 0, v: Math.floor(+o.v) || 0, p, a, n: Math.floor(+o.n) || 0, fin: +o.fin || 0 };
+}
+const sharedSky = () => shared("sky", null, normSky);
+const WAITING_SKY = normSky({ id: 0, v: 0, p: 0, a: "" }); // shown for the moment before state arrives
+const skyNow = () => (amHost && host.sky) || sharedSky() || WAITING_SKY;
+
+/** The picture for picture number `id`: seeded, never the same one twice in a row. */
+function pickPicture(id, prev) {
+  const r = mulberry32(id * 7919 + 17);
+  let p = Math.floor(r() * PICTURES.length);
+  if (p === prev) p = (p + 1 + Math.floor(r() * (PICTURES.length - 1))) % PICTURES.length;
+  return p;
+}
+const newSky = (id, prev, v) => { const p = pickPicture(id, prev); return { id, v, p, a: ".".repeat(PICTURES[p].pts.length), n: 0, fin: 0 }; };
+
+/** Where picture number `id` sits in the box: a little bigger or smaller, a little to one side. */
+const placeCache = new Map();
+function placement(id) {
+  if (!placeCache.has(id)) { const r = mulberry32(id * 104729 + 3); placeCache.set(id, { sc: 0.86 + r() * 0.12, dx: (r() - 0.5) * 80, dy: (r() - 0.5) * 50 }); }
+  return placeCache.get(id);
+}
+const placePt = (pl, x, y) => [(x - 500) * pl.sc + 500 + pl.dx, (y - 400) * pl.sc + 400 + pl.dy];
+/** The stars of a sky in box units (still, without the "alive" motion). */
+function starsOf(sky) { const pl = placement(sky.id); return PICTURES[sky.p].pts.map(([x, y]) => placePt(pl, x, y)); }
+function nearestSleeping(stars, awake, x, y, maxD) {
+  let best = -1, bd = maxD * maxD;
+  stars.forEach(([sx, sy], i) => { const d = (sx - x) ** 2 + (sy - y) ** 2; if (awake[i] !== "*" && d < bd) { bd = d; best = i; } });
+  return best;
+}
+
+/** Become host: take the sky exactly as state has it (or start the very first picture). */
+function adoptSky() {
+  const s = sharedSky();
+  host.sky = s ? { ...s } : newSky(1, -1, 0);
+  host.dirty = !s;
+  const list = parse(S.shared.bud, []);
+  host.buds = (Array.isArray(list) ? list : []).map((b) => ({ c: colIdx(b.c), nextAt: performance.now() + rnd(800, 2000), throwAt: -1e9 }));
+  host.budRaw = typeof S.shared.bud === "string" ? S.shared.bud : "";
+  host.adopted = true;
+}
+function writeSky(now) {
+  const sh = sharedSky();
+  host.sky.v = Math.max(host.sky.v, sh ? sh.v : 0) + 1; // never below the version already in state
+  net.setShared("sky", JSON.stringify(host.sky));
+  host.dirty = false; host.lastWrite = now;
+}
+function wakeStar(i) { const s = host.sky; s.a = s.a.slice(0, i) + "*" + s.a.slice(i + 1); s.n = 0; host.dirty = true; }
+
+/** A rocket (kind 0) or sparkler (kind 1) burst at box point (x, y), made for picture `k`: which star does it wake? */
+function applyBurst(k, x, y, kind, human) {
+  const sky = host.sky;
+  if (!sky || k !== sky.id || sky.fin || kind === 2) return -1; // a stale picture, the finale, or a buddy's show rocket
+  if (human) host.lastHumanAt = performance.now();
+  const stars = starsOf(sky);
+  let i = nearestSleeping(stars, sky.a, x, y, kind === 1 ? CONFIG.sparkWakeDist : CONFIG.wakeDist);
+  if (i < 0 && kind === 0) { // nothing near: every few rockets still wake the closest one, so the picture always gets finished
+    sky.n++; host.dirty = true;
+    if (sky.n >= CONFIG.wakeEvery) i = nearestSleeping(stars, sky.a, x, y, 1e9);
+  }
+  if (i >= 0) wakeStar(i);
+  return i;
+}
+
+function hostTick(now) {
+  if (!host.adopted) adoptSky();
+  const sh = sharedSky();
+  if (sh && sh.v > host.sky.v) host.sky = { ...sh }; // someone wrote a newer sky: go on from that
+  const sky = host.sky;
+  if (sky.fin) {
+    const age = Date.now() - sky.fin;
+    if (age > CONFIG.finaleMs + CONFIG.driftMs + 200 || age < -15000) { host.sky = newSky(sky.id + 1, sky.p, sky.v); host.dirty = true; }
+  } else if (!sky.a.includes(".")) { sky.fin = Date.now(); host.dirty = true; }
+  buddiesTick(now);
+  if (host.dirty && now - host.lastWrite > 120) writeSky(now);
+}
+
+// ── BUDDIES (HOST) ──────────────────────────────────────────────────────────────────
+/** Colours in use by live people (and by buddies, unless `skipBuddies`). */
+function coloursInUse(skipBuddies) {
+  const used = new Set(), live = new Set(livePlayers());
+  for (const [id, p] of Object.entries(S.entities.players || {})) if (live.has(id) && id !== net.sessionId && p.c !== undefined) used.add(colIdx(p.c));
+  used.add(myColour);
+  if (!skipBuddies) for (const b of buddyList()) used.add(b.c);
+  return used;
+}
+function buddyList() { return amHost ? host.buds : shared("bud", [], (l) => (Array.isArray(l) ? l.map((b) => ({ c: colIdx(b.c) })) : [])); }
+
+function buddiesTick(now) {
+  const humans = livePlayers().length;
+  const want = ATTRACT ? 2 : CONFIG.buddies[Math.min(CONFIG.buddies.length, Math.max(1, humans)) - 1];
+  while (host.buds.length > want) host.buds.pop();
+  const people = coloursInUse(true);
+  for (const b of host.buds) if (people.has(b.c)) b.c = -1; // a person has this colour: the buddy changes
+  for (const b of host.buds) if (b.c < 0) { const used = new Set([...people, ...host.buds.map((o) => o.c)]); b.c = BUDDY_ORDER.find((c) => !used.has(c)) ?? 7; }
+  while (host.buds.length < want) { const used = new Set([...people, ...host.buds.map((o) => o.c)]); host.buds.push({ c: BUDDY_ORDER.find((c) => !used.has(c)) ?? 7, nextAt: now + rnd(1500, 3000), throwAt: -1e9 }); }
+  const raw = JSON.stringify(host.buds.map((b) => ({ c: b.c })));
+  if (raw !== host.budRaw) { host.budRaw = raw; net.setShared("bud", raw); }
+  const sky = host.sky, every = ATTRACT ? CONFIG.attractBuddyEvery : CONFIG.buddyEvery;
+  for (const b of host.buds) {
+    if (now < b.nextAt) continue;
+    b.nextAt = now + rnd(every[0], every[1]) * 1000;
+    if (sky.fin) continue; // the finale is everyone's show: buddies watch it
+    const sleeping = [...sky.a].map((c, i) => (c === "." ? i : -1)).filter((i) => i >= 0);
+    const busy = !ATTRACT && now - host.lastHumanAt < CONFIG.buddyWait * 1000; // a person is playing: leave the stars to them
+    const vb = visibleBox();
+    let x, y, kind = 0;
+    if (busy || !sleeping.length) { x = rnd(vb.x0, vb.x1); y = rnd(vb.y0, lerp(vb.y0, vb.y1, 0.5)); kind = 2; }
+    else {
+      const [sx, sy] = starsOf(sky)[sleeping[Math.floor(Math.random() * sleeping.length)]], a = rnd(0, Math.PI * 2), d = Math.sqrt(Math.random()) * CONFIG.buddyAimErr;
+      x = clamp(sx + Math.cos(a) * d, vb.x0, vb.x1); y = clamp(sy + Math.sin(a) * d, vb.y0, vb.y1);
+    }
+    b.throwAt = now;
+    launchRocket({ x, y, seed: newSeed(), kind, c: b.c, bud: true, k: sky.id, send: true });
+  }
+}
+
+// ── FIREWORKS ───────────────────────────────────────────────────────────────────────
+const rockets = [], parts = [], glows = [];
+let sendQueue = [], lastFw = 0, fwSent = 0; // fwSent counts `fw` messages (the tests read it)
+const newSeed = () => Math.floor(Math.random() * 1e6);
+const shapeOf = (seed) => SHAPES[seed % SHAPES.length];
+const secondColour = (c, seed) => (c + 1 + (Math.floor(seed / 7) % 7)) % 8; // never the same as c
+const recentBursts = []; // the last bursts on this screen: { x, y, seed, shape, c, at } (the tests read it)
+
+/** The part of the box this screen can see, in box units (taps can land outside the box itself). */
+function visibleBox() {
+  const [x0, y0] = toBox(L.W * 0.04, L.skyTop + 20), [x1, y1] = toBox(L.W * 0.96, L.skyBot - 10);
+  return { x0, y0, x1, y1 };
+}
+
+/** Send a rocket up. o: { x, y (box), seed, kind 0 rocket | 2 show rocket, c, bud, k, send, mine, human } */
+function launchRocket(o) {
+  const vb = visibleBox();
+  const x1 = clamp(o.x, vb.x0, vb.x1), y1 = clamp(o.y, vb.y0, vb.y1); // drawn inside what this screen can see
+  const r = mulberry32(o.seed + 11);
+  let x0 = x1 + (r() - 0.5) * 160, y0 = toBox(0, L.gT + 6)[1];
+  if (o.bud) { const at = toBox(...slotPos(o.c)); x0 = at[0]; y0 = at[1] - 40; }
+  if (o.send) queueBurst(o.k, [Math.round(o.x), Math.round(o.y), o.seed, o.kind, o.c, o.bud ? 1 : 0]);
+  rockets.push({ ...o, x0, y0, x1, y1, t: 0 });
+  if (rockets.length > CONFIG.maxRockets) burstRocket(rockets.shift());
+  sound.whoosh(o.mine ? 1 : 0.5);
+}
+
+function burstRocket(r) {
+  explode(r.x1, r.y1, r.seed, r.c, r.kind === 2 && r.finale ? 1.15 : 1);
+  if (r.kind === 2) return;
+  let woke = -1;
+  if (amHost) woke = applyBurst(r.k, r.x, r.y, 0, r.human);
+  else if (r.mine && r.k === view.id) woke = optimisticWake(r.x, r.y, CONFIG.wakeDist);
+  if (r.mine) myBurstResult(woke, r.x, r.y);
+}
+
+function queueBurst(k, e) {
+  if (net.offline) return;
+  sendQueue.push({ k, e });
+  if (sendQueue.length > 240) sendQueue.splice(0, sendQueue.length - 240);
+}
+/** At most one `fw` message per CONFIG.sendEvery: rockets first, sparkler bursts thinned to fit. */
+function flushFw(now) {
+  if (!sendQueue.length || now - lastFw < CONFIG.sendEvery) return;
+  lastFw = now;
+  const k = sendQueue[0].k, run = [];
+  while (sendQueue.length && sendQueue[0].k === k) run.push(sendQueue.shift().e);
+  const rocketsOut = run.filter((e) => e[3] !== 1), sparks = run.filter((e) => e[3] === 1);
+  const b = rocketsOut.slice(0, CONFIG.maxPerMsg);
+  if (rocketsOut.length > b.length) sendQueue.unshift(...rocketsOut.slice(b.length).map((e) => ({ k, e }))); // the rest go next time
+  const room = CONFIG.maxPerMsg - b.length;
+  if (sparks.length <= room) b.push(...sparks);
+  else for (let i = 0; i < room; i++) b.push(sparks[Math.floor((i * sparks.length) / room)]); // an even thin of the trail
+  while (b.length > 1 && JSON.stringify(b).length > 1900) b.pop();
+  if (!b.length) return;
+  net.send("fw", { k, b });
+  fwSent++;
+}
+
+/** Someone else's bursts arrive: the same rockets go up here, in their colours. */
+function onFw(m, from) {
+  if (!m || !Array.isArray(m.b)) return;
+  const k = Math.floor(+m.k) || 0, hostNow = isHost();
+  for (const e of m.b.slice(0, 60)) {
+    if (!Array.isArray(e)) continue;
+    const x = +e[0], y = +e[1], seed = Math.floor(+e[2]) || 0, kind = +e[3], c = colIdx(e[4]), bud = +e[5] === 1;
+    if (!isFinite(x) || !isFinite(y)) continue;
+    if (kind === 1) { const vb = visibleBox(); sparkleAt(clamp(x, vb.x0, vb.x1), clamp(y, vb.y0, vb.y1), c, seed, false); if (hostNow) applyBurst(k, x, y, 1, true); }
+    else {
+      if (bud) buddyThrew(c);
+      launchRocket({ x, y, seed, kind: kind === 2 ? 2 : 0, c, bud, k, human: !bud });
+    }
+  }
+}
+
+/** One burst: particles laid out by the seed, so every screen draws the same shape. */
+function explode(x, y, seed, c, big) {
+  const r = mulberry32(seed), shape = shapeOf(seed), c2 = secondColour(c, seed), R = CONFIG.burstR * big;
+  const add = (dx, dy, o) => parts.push({ x, y, vx: dx, vy: dy, t: 0, life: o.life || 1.8, col: o.col ?? c, size: o.size || 9, k: o.k ?? 2.6, g: o.g ?? 40, spin: o.spin || 0, drip: !!o.drip, tw: r() * 6 });
+  const K = 2.6; // drag: a particle with speed v travels v / K before it stops, so the shape holds
+  if (shape === "ring") for (let i = 0; i < 40; i++) { const a = (i / 40) * Math.PI * 2; add(Math.cos(a) * R * K, Math.sin(a) * R * K, { col: i % 2 ? c : c2 }); }
+  if (shape === "chrysanthemum") for (let i = 0; i < 70; i++) { const a = r() * Math.PI * 2, s = (0.35 + 0.65 * Math.sqrt(r())) * R * K; add(Math.cos(a) * s, Math.sin(a) * s, { col: r() < 0.6 ? c : c2, g: 70, life: 1.9 + r() * 0.4 }); }
+  if (shape === "willow") for (let i = 0; i < 44; i++) { const a = r() * Math.PI * 2, s = (0.6 + 0.4 * r()) * R * 2.2; add(Math.cos(a) * s, Math.sin(a) * s, { col: i % 3 ? c2 : c, g: 150, k: 2.2, life: 2.6, drip: true, size: 8 }); }
+  if (shape === "heart") for (let i = 0; i < 44; i++) { const t = (i / 44) * Math.PI * 2, hx = 16 * Math.sin(t) ** 3, hy = -(13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t)); add((hx / 17) * R * K, (hy / 17) * R * K, { col: c, g: 25 }); }
+  if (shape === "heart") for (let i = 0; i < 10; i++) { const a = r() * Math.PI * 2; add(Math.cos(a) * 40, Math.sin(a) * 40, { col: c2, g: 25, size: 7 }); }
+  if (shape === "star") for (let i = 0; i < 10; i++) {
+    const a0 = -Math.PI / 2 + (i * Math.PI) / 5, a1 = -Math.PI / 2 + ((i + 1) * Math.PI) / 5, r0 = i % 2 ? 0.45 : 1, r1 = i % 2 ? 1 : 0.45;
+    for (let j = 0; j < 5; j++) { const f = j / 5, px = lerp(Math.cos(a0) * r0, Math.cos(a1) * r1, f), py = lerp(Math.sin(a0) * r0, Math.sin(a1) * r1, f); add(px * R * K, py * R * K, { col: i % 2 ? c2 : c, g: 25 }); }
+  }
+  if (shape === "smiley") {
+    for (let i = 0; i < 34; i++) { const a = (i / 34) * Math.PI * 2; add(Math.cos(a) * R * K, Math.sin(a) * R * K, { col: c, g: 20 }); }
+    for (const ex of [-0.35, 0.35]) for (let i = 0; i < 4; i++) add((ex + (i % 2) * 0.06) * R * K, (-0.28 + (i >> 1) * 0.06) * R * K, { col: c2, g: 20 });
+    for (let i = 0; i < 12; i++) { const a = Math.PI * (0.18 + (0.64 * i) / 11); add(Math.cos(a) * 0.56 * R * K, Math.sin(a) * 0.56 * R * K, { col: c2, g: 20 }); }
+  }
+  if (shape === "spiral") for (let arm = 0; arm < 3; arm++) for (let j = 0; j < 15; j++) { const a = (arm * Math.PI * 2) / 3 + j * 0.3, d = ((j + 1) / 15) * R * K; add(Math.cos(a) * d, Math.sin(a) * d, { col: arm % 2 ? c2 : c, spin: 2.4, g: 30 }); }
+  glows.push({ x, y, c, t: 0, life: 1.1, r: R * 1.2 });
+  if (parts.length > CONFIG.maxParticles) parts.splice(0, parts.length - CONFIG.maxParticles);
+  recentBursts.push({ x: Math.round(x), y: Math.round(y), seed, shape, c, at: performance.now() });
+  if (recentBursts.length > 40) recentBursts.shift();
+  const [sx, sy] = toScreen(x, y);
+  lastBigBurstAt = performance.now();
+  townReacts(sx, sy, c);
+  sound.pom(y);
+}
+
+/** A little sparkler burst (from a drag), right where the finger is. */
+function sparkleAt(x, y, c, seed, mine) {
+  const r = mulberry32(seed);
+  for (let i = 0; i < 10; i++) { const a = r() * Math.PI * 2, s = 60 + r() * 120; parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, t: 0, life: 0.45 + r() * 0.35, col: i % 3 ? c : 8, size: 6, k: 3, g: 60, spin: 0, drip: false, tw: r() * 6 }); }
+  glows.push({ x, y, c, t: 0, life: 0.5, r: 60 });
+  if (parts.length > CONFIG.maxParticles) parts.splice(0, parts.length - CONFIG.maxParticles);
+  sound.tinkle(y, mine ? 1 : 0.5);
+}
+
+function simulate(dt, now) {
+  for (let i = rockets.length - 1; i >= 0; i--) {
+    const r = rockets[i];
+    r.t += dt;
+    const u = Math.min(1, r.t / CONFIG.flight), e = 1 - (1 - u) * (1 - u);
+    r.cx = lerp(r.x0, r.x1, u); r.cy = lerp(r.y0, r.y1, e);
+    if (Math.random() < 0.9) parts.push({ x: r.cx + rnd(-3, 3), y: r.cy + rnd(0, 6), vx: rnd(-20, 20), vy: rnd(20, 70), t: 0, life: rnd(0.3, 0.6), col: Math.random() < 0.5 ? 8 : r.c, size: 5, k: 2, g: 50, spin: 0, drip: false, tw: rnd(0, 6) });
+    if (u >= 1) { rockets.splice(i, 1); burstRocket(r); }
+  }
+  let w = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    p.t += dt;
+    if (p.t >= p.life) continue;
+    const f = Math.exp(-p.k * dt);
+    p.vx *= f; p.vy = p.vy * f + p.g * dt;
+    if (p.spin) { const a = p.spin * dt, cs = Math.cos(a), sn = Math.sin(a), vx = p.vx; p.vx = vx * cs - p.vy * sn; p.vy = vx * sn + p.vy * cs; }
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    if (p.drip && p.t > 0.5 && Math.random() < dt * 7) parts.push({ x: p.x, y: p.y, vx: 0, vy: 20, t: 0, life: 0.7, col: p.col, size: 4, k: 1, g: 60, spin: 0, drip: false, tw: 0 });
+    parts[w++] = p;
+  }
+  parts.length = w;
+  if (parts.length > CONFIG.maxParticles) parts.splice(0, parts.length - CONFIG.maxParticles);
+  for (let i = glows.length - 1; i >= 0; i--) { glows[i].t += dt; if (glows[i].t > glows[i].life) glows.splice(i, 1); }
+  for (const h of houses) for (const win of h.wins) win.glow *= Math.exp(-dt * 0.8);
+  // the finale's rockets, on this screen's own clock
+  if (view.finList && view.finAt !== null) while (view.finIdx < view.finList.length && now - view.finAt >= view.finList[view.finIdx].at) {
+    const f = view.finList[view.finIdx++];
+    launchRocket({ x: f.x, y: f.y, seed: f.seed, kind: 2, c: f.c, finale: true, k: view.id });
+  }
+}
+
+// ── MY VIEW ─────────────────────────────────────────────────────────────────────────
+// What this screen shows: the sky from state, plus my own wakes before the host confirms them.
+const view = { id: -1, p: 0, stars: [], shown: [], amt: [], born: [], twinkled: new Set(), opt: new Map(), finAt: null, finList: null, finIdx: 0, leaving: null, appearAt: 0, glow: -1, first: true, wakes: 0 };
+const me = { misses: 0, lastInput: -1e9, ptr: null, sentP: "", lastP: 0 };
+let myColour = 0;
+
+function updateView(now) {
+  const sky = skyNow();
+  if (sky.id !== view.id) {
+    if (view.id > 0 && view.stars.length) { // the old picture drifts away (if it wasn't already)
+      const start = view.finAt !== null ? Math.min(now, view.finAt + CONFIG.finaleMs) : now;
+      view.leaving = { id: view.id, p: view.p, start };
+    }
+    const fresh = view.first || sky.id === 0;
+    Object.assign(view, { id: sky.id, p: sky.p, stars: starsOf(sky), opt: new Map(), finAt: null, finList: null, finIdx: 0, glow: -1, appearAt: fresh ? now - CONFIG.appearMs : now });
+    view.shown = [...sky.a].map((ch) => ch === "*"); view.amt = view.shown.map((s) => (s ? 1 : 0)); view.born = view.shown.map(() => -1e9);
+    view.twinkled = new Set(view.shown.flatMap((s, i) => (s ? [i] : [])));
+    me.misses = 0;
+  }
+  if (view.leaving && now - view.leaving.start > CONFIG.driftMs) view.leaving = null;
+  for (let i = 0; i < view.stars.length; i++) {
+    const truth = sky.a[i] === "*";
+    if (truth) view.opt.delete(i);
+    const want = truth || (view.opt.get(i) || 0) > now;
+    if (want && !view.shown[i]) { // a star twinkles (sparkle + chime) once per picture, even if it fell back asleep for a moment
+      view.shown[i] = true;
+      if (!view.twinkled.has(i)) { view.twinkled.add(i); view.born[i] = now; if (!view.first) starWoke(i); }
+    }
+    else if (!want && view.shown[i]) view.shown[i] = false; // the host disagreed: it softly goes back to sleep
+    view.amt[i] += ((view.shown[i] ? 1 : 0) - view.amt[i]) * 0.12;
+  }
+  if (view.glow >= 0 && view.shown[view.glow]) view.glow = -1;
+  if (sky.fin && view.finAt === null) {
+    const age = Date.now() - sky.fin;
+    view.finAt = now - (view.first ? Math.max(0, age) : clamp(age, 0, 300)); // just seen: start now (clocks differ a little)
+    if (now - view.finAt < CONFIG.finaleMs - 500) startFinale(now);
+  }
+  if (sky.id > 0) view.first = false;
+}
+
+/** My own burst near a sleeping star wakes it here at once; the host's `sky` confirms it. */
+function optimisticWake(x, y, d) {
+  const awake = view.shown.map((s) => (s ? "*" : ".")).join("");
+  const i = nearestSleeping(view.stars, awake, x, y, d);
+  if (i >= 0) view.opt.set(i, performance.now() + 4000); // the host's truth normally lands well inside this
+  return i;
+}
+function myBurstResult(woke, x, y) {
+  if (woke >= 0) { me.misses = 0; view.glow = -1; return; }
+  if (++me.misses >= CONFIG.hintAfter && !skyNow().fin) { // after two misses the star to aim for glows and bounces
+    const awake = view.shown.map((s) => (s ? "*" : ".")).join("");
+    view.glow = nearestSleeping(view.stars, awake, x, y, 1e9);
+  }
+}
+function starWoke(i) {
+  view.wakes++;
+  const [x, y] = view.stars[i];
+  for (let j = 0; j < 14; j++) { const a = (j / 14) * Math.PI * 2; parts.push({ x, y, vx: Math.cos(a) * 160, vy: Math.sin(a) * 160, t: 0, life: 0.7, col: 8, size: 7, k: 4, g: 0, spin: 0, drip: false, tw: j }); }
+  sound.chime(i);
+  for (const a of hillAnimals) cheer(a.key, 0.6);
+}
+
+/** The grand finale: rockets in every player's colours, a tune, and the picture comes alive. */
+function startFinale(now) {
+  const r = mulberry32(view.id * 977 + 13), cols = roomColours(), vb = visibleBox(), list = [];
+  for (let i = 0; i < 15; i++) list.push({ at: 300 + i * 210 + r() * 120, x: lerp(vb.x0 + 40, vb.x1 - 40, r()), y: lerp(vb.y0 + 30, lerp(vb.y0, vb.y1, 0.6), r()), seed: Math.floor(r() * 1e6), c: cols[i % cols.length] });
+  for (let i = 0; i < 4; i++) list.push({ at: 3350, x: lerp(vb.x0 + 60, vb.x1 - 60, (i + 0.5) / 4), y: lerp(vb.y0, vb.y1, 0.25 + (i % 2) * 0.12), seed: Math.floor(r() * 1e6), c: cols[(i + 1) % cols.length] });
+  view.finList = list; view.finIdx = 0;
+  sound.tune();
+  say(PICTURES[view.p].say);
+  for (const a of hillAnimals) cheer(a.key, 1.6);
+}
+function roomColours() {
+  const live = new Set(livePlayers()), out = new Set([myColour]);
+  for (const [id, p] of Object.entries(S.entities.players || {})) if (live.has(id) && p.c !== undefined) out.add(colIdx(p.c));
+  for (const b of buddyList()) out.add(b.c);
+  return [...out];
+}
+
+// ── SOUND ───────────────────────────────────────────────────────────────────────────
+let ac = null, master = null, noiseBuf = null, muted = false, soundTokens = CONFIG.soundsPerSec, tokenAt = 0, oohAt = 0;
+try { muted = localStorage.getItem("mpa-mute") === "1"; } catch {}
+function initAudio() {
+  if (ATTRACT) return;
+  if (ac) { if (ac.state === "suspended") ac.resume().catch(() => {}); return; }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  try { ac = new AC(); } catch { ac = null; return; }
+  master = ac.createGain(); master.gain.value = muted ? 0 : CONFIG.volume;
+  const comp = ac.createDynamicsCompressor(); comp.threshold.value = -20; comp.ratio.value = 6;
+  master.connect(comp); comp.connect(ac.destination);
+  noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+  const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+}
+/** One soft note: a short attack ramp (no clicks) and a gentle fade. */
+function tone(f, t, dur, peak, type = "sine", dest = master) {
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = type; o.frequency.value = f;
+  g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(peak, t + 0.015); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g); g.connect(dest); o.start(t); o.stop(t + dur + 0.05);
+  return o;
+}
+function lowpass(f) { const l = ac.createBiquadFilter(); l.type = "lowpass"; l.frequency.value = f; l.connect(master); return l; }
+const canSound = () => ac && !muted && ac.state === "running";
+function spend() { const now = performance.now(); soundTokens = Math.min(CONFIG.soundsPerSec, soundTokens + ((now - tokenAt) / 1000) * CONFIG.soundsPerSec); tokenAt = now; if (soundTokens < 1) return false; soundTokens--; return true; }
+const heightNote = (y) => Math.round(clamp(1 - y / CONFIG.boxH, 0, 1) * 7) + 3; // higher bursts, higher notes
+const sound = {
+  whoosh(vol) {
+    if (!canSound() || !spend()) return;
+    const t = ac.currentTime, src = ac.createBufferSource(), bp = ac.createBiquadFilter(), g = ac.createGain();
+    src.buffer = noiseBuf; bp.type = "bandpass"; bp.Q.value = 1.2;
+    bp.frequency.setValueAtTime(300, t); bp.frequency.exponentialRampToValueAtTime(1300, t + CONFIG.flight);
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(0.1 * vol, t + 0.12); g.gain.exponentialRampToValueAtTime(0.0001, t + CONFIG.flight);
+    src.connect(bp); bp.connect(g); g.connect(lowpass(1800)); src.start(t); src.stop(t + CONFIG.flight + 0.05);
+  },
+  pom(y) {
+    if (!canSound() || !spend()) return;
+    const t = ac.currentTime, lp = lowpass(500), o = tone(130, t, 0.5, 0.32, "sine", lp);
+    o.frequency.exponentialRampToValueAtTime(55, t + 0.35);
+    const n = heightNote(y);
+    [0, 2, 4].forEach((k, i) => tone(note(n + k), t + 0.05 + i * 0.07, 0.6, 0.06, "triangle", lowpass(2400)));
+  },
+  tinkle(y, vol) { if (!canSound() || Math.random() > 0.35 || !spend()) return; tone(note(heightNote(y) + 5), ac.currentTime, 0.3, 0.035 * vol, "sine"); },
+  chime(i) { if (!canSound()) return; const t = ac.currentTime, f = note(8 + (i % 7)); tone(f, t, 1.4, 0.09); tone(f * 2.01, t, 0.8, 0.025); },
+  ooh() {
+    if (!canSound()) return;
+    const now = performance.now(); if (now - oohAt < 1400) return; oohAt = now;
+    const t = ac.currentTime, lp = lowpass(800);
+    for (const f of [262, 330]) {
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = "triangle"; o.frequency.setValueAtTime(f * 0.92, t); o.frequency.linearRampToValueAtTime(f * 1.06, t + 0.4); o.frequency.linearRampToValueAtTime(f, t + 0.9);
+      g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(0.05, t + 0.2); g.gain.exponentialRampToValueAtTime(0.0001, t + 1);
+      o.connect(g); g.connect(lp); o.start(t); o.stop(t + 1.05);
+    }
+  },
+  tune() { if (!canSound()) return; const t = ac.currentTime; [5, 7, 9, 12, 9, 12, 14, 15].forEach((n, i) => { tone(note(n), t + 0.2 + i * 0.4, 0.9, 0.08, "triangle"); tone(note(n) * 2, t + 0.2 + i * 0.4, 0.5, 0.02); }); },
+};
+/** Say a short word, if the browser can. Never throws, never lags behind (cancels what was queued). */
+function say(text) {
+  if (!CONFIG.speak || muted || ATTRACT) return;
+  try {
+    const s = window.speechSynthesis;
+    if (!s || typeof SpeechSynthesisUtterance === "undefined") return;
+    s.cancel();
+    const u = new SpeechSynthesisUtterance(text); u.rate = 0.9; u.pitch = 1.25; u.volume = 0.8;
+    s.speak(u);
+  } catch {}
+}
+
+// ── DRAW ────────────────────────────────────────────────────────────────────────────
+const cv = $("game"), ctx = cv.getContext("2d");
+const L = {}; // the layout, worked out in fit()
+const houses = [];
+const safeEl = document.createElement("div");
+safeEl.style.cssText = "position:fixed;left:0;top:0;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)";
+document.body.append(safeEl);
+const bgStars = Array.from({ length: 70 }, () => ({ x: Math.random(), y: Math.random() * 0.8, r: rnd(0.6, 1.6), ph: rnd(0, 6) }));
+const sprites = [...ANIMALS.map((a) => a.col), "#ffe9a0"].map((col) => { // index 8 = gold
+  const c = document.createElement("canvas"); c.width = c.height = 32;
+  const g = c.getContext("2d"), gr = g.createRadialGradient(16, 16, 0, 16, 16, 16);
+  gr.addColorStop(0, "#ffffff"); gr.addColorStop(0.25, col); gr.addColorStop(1, col + "00");
+  g.fillStyle = gr; g.fillRect(0, 0, 32, 32); return c;
+});
+
+function fit() {
+  const DPR = Math.min(2, devicePixelRatio || 1), W = innerWidth, H = innerHeight;
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+  const cs = getComputedStyle(safeEl), sb = parseFloat(cs.paddingBottom) || 0, st = parseFloat(cs.paddingTop) || 0;
+  const m = Math.min(W, H), townH = clamp(m * 0.22, 76, 180) + sb, gT = H - townH;
+  const r = clamp(m * 0.042, 15, 32); // an animal's head radius
+  const hill = { cx: W * 0.32, hw: W * 0.44, base: gT + townH * 0.5, h: townH * 0.58 };
+  const crest = hill.base - hill.h;
+  const skyTop = st + 8, skyBot = crest - r * 2.4;
+  const s = Math.min((W * 0.96) / CONFIG.boxW, (skyBot - skyTop - 10) / CONFIG.boxH);
+  Object.assign(L, { W, H, DPR, gT, townH, r, hill, skyTop, skyBot, s, ox: (W - CONFIG.boxW * s) / 2, oy: skyTop + (skyBot - skyTop - CONFIG.boxH * s) / 2 });
+  L.moon = { r: clamp(m * 0.085, 30, 70) }; L.moon.x = W - L.moon.r * 1.35 - 8; L.moon.y = skyTop + L.moon.r * 1.25;
+  L.skyGrad = ctx.createLinearGradient(0, 0, 0, gT);
+  L.skyGrad.addColorStop(0, "#2a3f9e"); L.skyGrad.addColorStop(0.6, "#3b58c4"); L.skyGrad.addColorStop(1, "#7a76d8");
+  houses.length = 0;
+  const HOUSE = [["#ffd6a5", "#e8576d"], ["#bde0fe", "#6c7fe0"], ["#ffe8a3", "#e98a4f"], ["#f8c8dc", "#8b6fd6"], ["#c9f2c7", "#e8576d"], ["#ffd6a5", "#6c7fe0"]];
+  [-0.66, -0.4, -0.14, 0.12, 0.38, 0.64].forEach((u, i) => {
+    const w = clamp(Math.min(hill.hw * 0.16, townH * 0.36), 20, 56), x = hill.cx + u * hill.hw;
+    houses.push({ x, y: hillY(x) + townH * 0.28, w, h: w * (0.8 + (i % 2) * 0.15), wall: HOUSE[i][0], roof: HOUSE[i][1], wins: [{ dx: -0.22, glow: 0, c: 0 }, { dx: 0.22, glow: 0, c: 0 }] });
+  });
+}
+addEventListener("resize", fit); addEventListener("orientationchange", fit);
+const toScreen = (x, y) => [L.ox + x * L.s, L.oy + y * L.s];
+const toBox = (x, y) => [(x - L.ox) / L.s, (y - L.oy) / L.s];
+function hillY(x) { const u = (x - L.hill.cx) / L.hill.hw; return L.hill.base - L.hill.h * Math.pow(Math.max(0, 1 - u * u), 0.7); }
+/** Where an animal of colour `c` sits on the hill (screen px, its feet). */
+function slotPos(c) { const x = lerp(Math.max(L.r * 1.3, L.hill.cx - L.hill.hw * 0.8), L.hill.cx + L.hill.hw * 0.72, c / 7); return [x, hillY(x) + 2]; }
+
+/** A burst near the town lights its windows; animals near it look up and go "ooooh". */
+function townReacts(sx, sy, c) {
+  const range = Math.max(170, Math.min(L.W, L.H) * 0.45);
+  for (const h of houses) for (const w of h.wins) { const d = Math.hypot(h.x - sx, h.y - sy); if (d < range && 1 - d / range > w.glow) { w.glow = 1 - d / range; w.c = c; } }
+  let near = false;
+  for (const a of hillAnimals) if (Math.hypot(a.x - sx, a.y - sy) < range * 1.4) { const st = animState(a.key); st.look = [sx, sy]; st.ooh = performance.now(); near = true; }
+  if (near) sound.ooh();
+}
+
+function draw(now, dt) {
+  const { W, H, DPR } = L, t = now / 1000;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.globalCompositeOperation = "source-over"; ctx.globalAlpha = 1;
+  ctx.fillStyle = L.skyGrad; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "#ffffff";
+  for (const s of bgStars) { ctx.globalAlpha = 0.35 + 0.35 * Math.sin(t * 1.5 + s.ph); ctx.beginPath(); ctx.arc(s.x * W, s.y * L.gT, s.r, 0, Math.PI * 2); ctx.fill(); }
+  ctx.globalAlpha = 1;
+  drawMoon(t);
+  if (view.leaving) drawPicture(view.leaving.id, view.leaving.p, null, now, 1, clamp((now - view.leaving.start) / CONFIG.driftMs, 0, 1), -1);
+  if (view.id > 0) drawPicture(view.id, view.p, view, now, smooth((now - view.appearAt) / CONFIG.appearMs), view.finAt !== null ? clamp((now - view.finAt - CONFIG.finaleMs) / CONFIG.driftMs, 0, 1) : 0, view.finAt !== null ? now - view.finAt : -1);
+  drawFireworks(t);
+  drawTown(t);
+  drawAnimals(now, t);
+  drawHint(now);
+}
+
+function drawMoon(t) {
+  const { x, y, r } = L.moon, nearest = nearestFinger(x, y);
+  const halo = ctx.createRadialGradient(x, y, r * 0.8, x, y, r * 2);
+  halo.addColorStop(0, "#fff6c855"); halo.addColorStop(1, "#fff6c800");
+  ctx.fillStyle = halo; ctx.beginPath(); ctx.arc(x, y, r * 2, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#fff3bf"; ctx.strokeStyle = "#e9d27a"; ctx.lineWidth = Math.max(2, r * 0.06);
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = "#f1df95";
+  for (const [cx, cy, cr] of [[0.4, -0.45, 0.14], [0.55, 0.25, 0.1], [-0.55, -0.15, 0.08]]) { ctx.beginPath(); ctx.arc(x + cx * r, y + cy * r, cr * r, 0, Math.PI * 2); ctx.fill(); }
+  drawFace(x, y + r * 0.05, r * 0.85, nearest, (performance.now() - lastBigBurstAt) < 1200 ? 1 : 0, "#5a4630");
+}
+
+/** Eyes that look at `look` (screen point or null), pink cheeks, a smile or an "ooh". */
+function drawFace(x, y, r, look, ooh, ink) {
+  let lx = 0, ly = 0;
+  if (look) { const dx = look[0] - x, dy = look[1] - y, d = Math.hypot(dx, dy) || 1; lx = (dx / d) * r * 0.09; ly = (dy / d) * r * 0.09; }
+  for (const side of [-1, 1]) {
+    ctx.fillStyle = "#ffffff"; ctx.beginPath(); ctx.ellipse(x + side * r * 0.36, y - r * 0.12, r * 0.2, r * 0.24, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = ink; ctx.beginPath(); ctx.arc(x + side * r * 0.36 + lx, y - r * 0.1 + ly, r * 0.12, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#ffffff"; ctx.beginPath(); ctx.arc(x + side * r * 0.36 + lx - r * 0.04, y - r * 0.15 + ly, r * 0.04, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#ff9fb080"; ctx.beginPath(); ctx.arc(x + side * r * 0.6, y + r * 0.25, r * 0.14, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.strokeStyle = ink; ctx.fillStyle = ink; ctx.lineWidth = Math.max(1.5, r * 0.08); ctx.lineCap = "round";
+  if (ooh > 0) { ctx.beginPath(); ctx.ellipse(x, y + r * 0.38, r * 0.1 * (0.6 + 0.4 * ooh), r * 0.14 * (0.6 + 0.4 * ooh), 0, 0, Math.PI * 2); ctx.fill(); }
+  else { ctx.beginPath(); ctx.arc(x, y + r * 0.2, r * 0.22, 0.2 * Math.PI, 0.8 * Math.PI); ctx.stroke(); }
+}
+
+/** How the finished picture moves ("comes alive"), in picture units. */
+function alivePt(pic, i, x, y, amt, t) {
+  const A = pic.alive;
+  if (!amt) return [x, y];
+  if (A.kind === "wave" && A.pts.includes(i)) { const [px, py] = pic.pts[A.pivot], a = Math.sin(t * 7) * 0.6 * amt, dx = x - px, dy = y - py; return [px + dx * Math.cos(a) - dy * Math.sin(a), py + dx * Math.sin(a) + dy * Math.cos(a)]; }
+  if (A.kind === "sail") return [x + Math.sin(t * 1.8) * 70 * amt, y + Math.sin(t * 3.6 + x / 200) * 12 * amt];
+  if (A.kind === "sway") { const a = Math.sin(t * 3) * 0.16 * amt, dx = x - 500, dy = y - 300; let nx = 500 + dx * Math.cos(a) - dy * Math.sin(a), ny = 300 + dx * Math.sin(a) + dy * Math.cos(a); if (A.pts.includes(i)) nx += Math.sin(t * 6 + i) * 30 * amt; return [nx, ny]; }
+  if (A.kind === "swim") { const sx = Math.sin(t * 2) * 50 * amt; return [x + sx, y + (A.pts.includes(i) ? Math.sin(t * 9) * 45 * amt : Math.sin(t * 4) * 6 * amt)]; }
+  if (A.kind === "flap") { const k = 1 - 0.45 * amt * (0.5 + 0.5 * Math.sin(t * 10)); return [500 + (x - 500) * k, y - Math.abs(Math.sin(t * 5)) * 20 * amt]; }
+  if (A.kind === "bounce") return [x, y - Math.abs(Math.sin(t * 5)) * 45 * amt];
+  return [x, y];
+}
+
+/** One star picture. v = my view (null for a picture drifting away: all awake). finT = ms into the finale (-1 = none). */
+function drawPicture(id, p, v, now, appear, drift, finT) {
+  const pic = PICTURES[p], pl = placement(id), t = now / 1000, s = L.s;
+  const done = !v || finT >= 0, join = !v ? 1 : finT >= 0 ? smooth(finT / 800) : 0;
+  const alive = !v ? 0 : finT >= 800 ? smooth((finT - 800) / 400) * (1 - smooth((finT - CONFIG.finaleMs + 300) / 400)) : 0;
+  const alpha = appear * (1 - drift);
+  if (alpha <= 0.01) return;
+  const pts = pic.pts.map(([x, y], i) => { const [ax, ay] = alivePt(pic, i, x, y, alive, t), [bx, by] = placePt(pl, ax, ay); return toScreen(bx, by - drift * 260); });
+  const lw = Math.max(3, 6 * s);
+  ctx.save(); ctx.globalAlpha = alpha; ctx.lineCap = "round";
+  // the dotted picture (sleeping), brighter between two awake stars, joined and glowing when finished
+  ctx.setLineDash([0.1, Math.max(9, 20 * s)]);
+  for (const [i, j] of pic.lines) {
+    const both = !v || (v.shown[i] && v.shown[j]);
+    ctx.strokeStyle = both ? "#ffe9a0" : "#d6ddff"; ctx.globalAlpha = alpha * (both ? 0.9 : 0.6); ctx.lineWidth = lw * (both ? 1.2 : 1);
+    ctx.beginPath(); ctx.moveTo(...pts[i]); ctx.lineTo(...pts[j]); ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  if (join > 0) for (const [i, j] of pic.lines) {
+    const [ax, ay] = pts[i], [bx, by] = pts[j], ex = lerp(ax, bx, join), ey = lerp(ay, by, join);
+    ctx.globalAlpha = alpha * 0.3; ctx.strokeStyle = "#ffd75e"; ctx.lineWidth = lw * 4; ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(ex, ey); ctx.stroke();
+    ctx.globalAlpha = alpha; ctx.strokeStyle = "#fff4c2"; ctx.lineWidth = lw; ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(ex, ey); ctx.stroke();
+  }
+  // the stars: sleepy faces until a burst wakes them
+  const rs = clamp(40 * s, 14, 30);
+  pts.forEach(([x, y], i) => {
+    const amt = v ? v.amt[i] : 1, age = v ? (now - v.born[i]) / 1000 : 9;
+    const pop = age < 1.2 ? Math.exp(-age * 4) * Math.sin(age * 18) * 0.45 : 0;
+    const hint = v && (v.glow === i || (handTarget() === i && hintOn(now))) ? 1 : 0;
+    const bounce = hint ? Math.abs(Math.sin(t * 5)) * rs * 0.5 : 0;
+    const sc = (0.8 + 0.25 * amt + pop + (done ? 0.12 * Math.sin(t * 6 + i) : 0) + 0.04 * Math.sin(t * 2 + i)) * rs;
+    ctx.globalAlpha = alpha;
+    if (amt > 0.05 || hint) { // a warm glow
+      ctx.globalCompositeOperation = "lighter"; ctx.globalAlpha = alpha * Math.max(amt * 0.7, hint * (0.4 + 0.3 * Math.sin(t * 6)));
+      ctx.drawImage(sprites[8], x - sc * 2.4, y - bounce - sc * 2.4, sc * 4.8, sc * 4.8);
+      ctx.globalCompositeOperation = "source-over"; ctx.globalAlpha = alpha;
+    }
+    drawStar(x, y - bounce, sc, amt, t + i);
+    if (hint) { ctx.globalAlpha = alpha * (0.5 + 0.4 * Math.sin(t * 6)); ctx.strokeStyle = "#ffffff"; ctx.lineWidth = Math.max(2.5, sc * 0.18); ctx.beginPath(); ctx.arc(x, y - bounce, sc * (1.7 + 0.25 * Math.sin(t * 6)), 0, Math.PI * 2); ctx.stroke(); }
+  });
+  ctx.restore();
+}
+
+function drawStar(x, y, r, amt, t) {
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) { const a = -Math.PI / 2 + (i * Math.PI) / 5, rr = i % 2 ? r * 0.52 : r; ctx.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr); }
+  ctx.closePath();
+  ctx.fillStyle = amt > 0.5 ? "#ffe066" : "#aab6f0"; ctx.globalAlpha *= 0.55 + 0.45 * amt;
+  ctx.lineJoin = "round"; ctx.lineWidth = Math.max(2, r * 0.18); ctx.strokeStyle = amt > 0.5 ? "#fff6c4" : "#c9d1ff";
+  ctx.stroke(); ctx.fill();
+  const ink = "#4a3f6b", fr = r * 0.5;
+  ctx.strokeStyle = ink; ctx.fillStyle = ink; ctx.lineWidth = Math.max(1.3, r * 0.1); ctx.lineCap = "round";
+  if (amt > 0.5) { // awake: open eyes and a smile
+    for (const sd of [-1, 1]) { ctx.beginPath(); ctx.arc(x + sd * fr * 0.45, y - fr * 0.05, Math.max(1.3, fr * 0.16), 0, Math.PI * 2); ctx.fill(); }
+    ctx.beginPath(); ctx.arc(x, y + fr * 0.15, fr * 0.35, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
+  } else { // asleep: closed eyes
+    for (const sd of [-1, 1]) { ctx.beginPath(); ctx.arc(x + sd * fr * 0.45, y - fr * 0.1, fr * 0.2, 0.1 * Math.PI, 0.9 * Math.PI); ctx.stroke(); }
+  }
+}
+
+function drawFireworks(t) {
+  const s = L.s, ps = Math.max(2.2, 9 * s) * 0.9;
+  ctx.globalCompositeOperation = "lighter";
+  for (const g of glows) { // a soft local glow, never the whole screen
+    const u = g.t / g.life, a = Math.min(1, u * 6) * (1 - u) * 0.22, [x, y] = toScreen(g.x, g.y), r = g.r * s;
+    ctx.globalAlpha = a; ctx.drawImage(sprites[g.c], x - r, y - r, r * 2, r * 2);
+  }
+  for (const p of parts) {
+    const u = p.t / p.life, a = Math.min(1, p.t / 0.08) * Math.pow(1 - u, 1.2) * (0.8 + 0.2 * Math.sin(p.t * 25 + p.tw));
+    if (a <= 0.02) continue;
+    const [x, y] = toScreen(p.x, p.y), r = Math.max(1.6, (p.size / 9) * ps * 1.6);
+    ctx.globalAlpha = a; ctx.drawImage(sprites[p.col], x - r, y - r, r * 2, r * 2);
+  }
+  for (const r of rockets) {
+    if (r.cx === undefined) continue;
+    const [x, y] = toScreen(r.cx, r.cy), rr = Math.max(4, 14 * s);
+    ctx.globalAlpha = 1; ctx.drawImage(sprites[8], x - rr, y - rr, rr * 2, rr * 2);
+  }
+  ctx.globalCompositeOperation = "source-over"; ctx.globalAlpha = 1;
+}
+
+function drawTown(t) {
+  const { W, H, DPR, gT, hill } = L;
+  // far hills on the horizon (rockets rise from behind them)
+  ctx.fillStyle = "#33449a"; ctx.beginPath(); ctx.moveTo(0, gT);
+  for (let x = 0; x <= W + 20; x += 20) ctx.lineTo(x, gT - 10 - Math.sin(x * 0.012) * 8 - Math.sin(x * 0.031 + 1) * 5);
+  ctx.lineTo(W, gT + 2); ctx.lineTo(0, gT + 2); ctx.fill();
+  // the lake mirrors the lights: a flipped copy of the sky just above the horizon
+  const lh = H - gT, band = Math.min(gT, lh * 3); // a tall band of sky, squashed into the lake
+  ctx.save(); ctx.setTransform(1, 0, 0, -1, 0, 2 * gT * DPR);
+  ctx.globalAlpha = 0.6; ctx.drawImage(cv, 0, (gT - band) * DPR, W * DPR, band * DPR, 0, (gT - lh) * DPR, W * DPR, lh * DPR);
+  ctx.restore();
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const lake = ctx.createLinearGradient(0, gT, 0, H); lake.addColorStop(0, "#3d5fc455"); lake.addColorStop(1, "#22408fdd");
+  ctx.fillStyle = lake; ctx.fillRect(0, gT, W, lh);
+  ctx.strokeStyle = "#ffffff30"; ctx.lineWidth = 2; ctx.lineCap = "round";
+  for (let i = 0; i < 7; i++) { const y = gT + lh * (0.15 + i * 0.12), x = ((i * 0.37 + t * 0.02) % 1) * W; ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + 30 + i * 6, y); ctx.stroke(); }
+  // the hill
+  const g = ctx.createLinearGradient(0, hill.base - hill.h, 0, H); g.addColorStop(0, "#4a9c7c"); g.addColorStop(1, "#2b6a66");
+  ctx.fillStyle = g; ctx.strokeStyle = "#6fc29b"; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(hill.cx - hill.hw, H + 4);
+  for (let x = hill.cx - hill.hw; x <= hill.cx + hill.hw; x += 6) ctx.lineTo(x, hillY(x));
+  ctx.quadraticCurveTo(hill.cx + hill.hw * 1.08, hill.base, hill.cx + hill.hw * 1.12, H + 4); // a gentle shore into the lake
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  // little houses; their windows light up in the colour of a nearby burst
+  for (const h of houses) {
+    const { x, y, w, h: hh } = h;
+    ctx.fillStyle = h.wall; ctx.strokeStyle = "#2b3566"; ctx.lineWidth = 2.5; ctx.lineJoin = "round";
+    ctx.beginPath(); ctx.roundRect(x - w / 2, y - hh, w, hh, 3); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = h.roof; ctx.beginPath(); ctx.moveTo(x - w * 0.62, y - hh + 1); ctx.lineTo(x, y - hh - w * 0.55); ctx.lineTo(x + w * 0.62, y - hh + 1); ctx.closePath(); ctx.fill(); ctx.stroke();
+    for (const win of h.wins) {
+      const wx = x + win.dx * w * 2 - w * 0.12, wy = y - hh * 0.72, ws = w * 0.24;
+      ctx.fillStyle = "#ffe8a0"; ctx.globalAlpha = 0.55 + 0.45 * win.glow; ctx.fillRect(wx, wy, ws, ws * 1.1);
+      if (win.glow > 0.05) { ctx.globalAlpha = win.glow * 0.8; ctx.fillStyle = ANIMALS[win.c].col; ctx.fillRect(wx, wy, ws, ws * 1.1); ctx.globalCompositeOperation = "lighter"; ctx.globalAlpha = win.glow * 0.5; ctx.drawImage(sprites[win.c], wx - ws, wy - ws, ws * 3, ws * 3); ctx.globalCompositeOperation = "source-over"; }
+      ctx.globalAlpha = 1; ctx.strokeRect(wx, wy, ws, ws * 1.1);
+    }
+  }
+}
+
+// ── ANIMALS ─────────────────────────────────────────────────────────────────────────
+// On the hill: the buddies, people who aren't touching right now, and a duck on the lake.
+// Fingers: each person's animal holds a sparkler where their finger is.
+let hillAnimals = []; // [{ key, x, y }] last frame, for the "ooooh" reactions
+const anims = new Map();
+const animState = (key) => { let s = anims.get(key); if (!s) { s = { ooh: -1e9, cheer: -1e9, cheerLen: 1, look: null, throwAt: -1e9 }; anims.set(key, s); } return s; };
+const cheer = (key, secs) => { const s = animState(key); s.cheer = performance.now(); s.cheerLen = secs; };
+const buddyThrew = (c) => { animState("b" + c).throwAt = performance.now(); };
+const avatars = new Map(); // other people's animals: id -> { x, y } (screen, eased)
+let lastBigBurstAt = -1e9;
+
+function drawAnimals(now, t) {
+  const r = L.r, list = [], fingers = [];
+  for (const b of buddyList()) { const [x, y] = slotPos(b.c), st = animState("b" + b.c); list.push({ key: "b" + b.c, c: b.c, x, y, throwing: now - (amHost ? b.throwAt ?? st.throwAt : st.throwAt) < 500 }); }
+  const live = new Set(livePlayers());
+  for (const [id, p] of Object.entries(S.entities.players || {})) {
+    if (id === net.sessionId || !live.has(id) || p.c === undefined) continue;
+    const c = colIdx(p.c), ptr = parse(p.p, null);
+    let av = avatars.get(id);
+    const [hx, hy] = slotPos(c), resting = !ptr || ptr.r;
+    const [tx, ty] = resting ? [hx, hy] : toScreen(+ptr.x || 0, +ptr.y || 0);
+    if (!av) { av = { x: tx, y: ty }; avatars.set(id, av); }
+    const k = 1 - Math.pow(0.0004, Math.min(0.05, 1 / 60)); av.x += (tx - av.x) * k; av.y += (ty - av.y) * k;
+    if (resting && Math.hypot(av.x - hx, av.y - hy) < 4) list.push({ key: "h" + id, c, x: hx, y: hy });
+    else fingers.push({ key: "h" + id, c, x: av.x, y: av.y, down: !!(ptr && ptr.d) });
+  }
+  for (const id of avatars.keys()) if (!live.has(id)) avatars.delete(id);
+  const mine = me.ptr && now - me.lastInput < CONFIG.restAfter;
+  if (mine) fingers.push({ key: "me", c: myColour, x: me.ptr.x, y: me.ptr.y, down: pointers.size > 0 || ATTRACT });
+  else list.push({ key: "me", c: myColour, ...{ x: slotPos(myColour)[0], y: slotPos(myColour)[1] } });
+  const duck = { key: "duck", x: L.W * 0.86 + Math.sin(t * 0.4) * L.W * 0.04, y: L.gT + (L.H - L.gT) * 0.42, duck: true };
+  hillAnimals = [...list, duck];
+  for (const a of list) drawAnimal(a.x, a.y, r, a.c, now, a.key, null, a.throwing);
+  drawDuck(duck.x, duck.y, r * 0.8, now);
+  for (const f of fingers) { // the animal stands up-left of the finger and holds the sparkler to it
+    drawAnimal(f.x - r * 1.3, f.y - r * 0.1, r * 0.85, f.c, now, f.key, [f.x, f.y], false);
+    sparklerTip(f.x, f.y, r, f.down, t);
+  }
+}
+
+function drawAnimal(x, y, r, c, now, key, spark, throwing) {
+  const A = ANIMALS[c], st = animState(key), ink = "#26305f";
+  const ca = (now - st.cheer) / 1000, cheering = ca < st.cheerLen;
+  const oohA = (now - st.ooh) / 1000, ooh = oohA < 1.3 ? 1 - oohA / 1.3 : 0;
+  const hop = (cheering ? Math.abs(Math.sin(ca * 9)) * r * 0.5 : 0) + (throwing ? r * 0.3 : 0);
+  const by = y - hop, hx = x, hy = by - r * 1.55;
+  ctx.lineWidth = Math.max(2, r * 0.13); ctx.strokeStyle = ink; ctx.lineJoin = "round"; ctx.lineCap = "round";
+  // body
+  ctx.fillStyle = A.col; ctx.beginPath(); ctx.ellipse(x, by - r * 0.55, r * 0.8, r * 0.62, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = "#ffffff55"; ctx.beginPath(); ctx.ellipse(x, by - r * 0.45, r * 0.42, r * 0.36, 0, 0, Math.PI * 2); ctx.fill();
+  // an arm up when throwing, cheering or holding a sparkler
+  const armUp = throwing || cheering || spark;
+  const paw = spark ? [x + r * 0.95, by - r * 0.85] : armUp ? [x + r * 0.9, by - r * 1.6] : [x + r * 0.75, by - r * 0.45];
+  if (spark) { ctx.strokeStyle = "#c9cde0"; ctx.lineWidth = Math.max(2, r * 0.1); ctx.beginPath(); ctx.moveTo(...paw); ctx.lineTo(...spark); ctx.stroke(); ctx.strokeStyle = ink; ctx.lineWidth = Math.max(2, r * 0.13); }
+  ctx.fillStyle = A.col; ctx.beginPath(); ctx.arc(paw[0], paw[1], r * 0.24, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  // ears and the rest of the head, by animal
+  ctx.fillStyle = A.col;
+  const look = st.look && ooh > 0 ? st.look : spark ? [spark[0], spark[1] - r] : nearestFinger(hx, hy) || [hx, hy - 100];
+  if (A.kind === "fox" || A.kind === "cat") { const tall = A.kind === "fox" ? 1.45 : 1.25; for (const sd of [-1, 1]) { ctx.beginPath(); ctx.moveTo(hx + sd * r * 0.85, hy - r * 0.1); ctx.lineTo(hx + sd * r * 0.62, hy - r * tall); ctx.lineTo(hx + sd * r * 0.15, hy - r * 0.8); ctx.closePath(); ctx.fill(); ctx.stroke(); } }
+  if (A.kind === "bunny") for (const sd of [-1, 1]) { ctx.beginPath(); ctx.ellipse(hx + sd * r * 0.38, hy - r * 1.25, r * 0.24, r * 0.62, sd * 0.12, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); ctx.fillStyle = "#ffc2dc"; ctx.beginPath(); ctx.ellipse(hx + sd * r * 0.38, hy - r * 1.2, r * 0.1, r * 0.4, sd * 0.12, 0, Math.PI * 2); ctx.fill(); ctx.fillStyle = A.col; }
+  if (A.kind === "bear") for (const sd of [-1, 1]) { ctx.beginPath(); ctx.arc(hx + sd * r * 0.7, hy - r * 0.7, r * 0.32, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); }
+  if (A.kind === "pig") for (const sd of [-1, 1]) { ctx.beginPath(); ctx.moveTo(hx + sd * r * 0.85, hy - r * 0.35); ctx.lineTo(hx + sd * r * 0.75, hy - r * 1.05); ctx.lineTo(hx + sd * r * 0.25, hy - r * 0.85); ctx.closePath(); ctx.fill(); ctx.stroke(); }
+  if (A.kind === "owl") for (const sd of [-1, 1]) { ctx.beginPath(); ctx.moveTo(hx + sd * r * 0.85, hy - r * 0.35); ctx.lineTo(hx + sd * r * 0.8, hy - r * 1.15); ctx.lineTo(hx + sd * r * 0.3, hy - r * 0.85); ctx.closePath(); ctx.fill(); ctx.stroke(); }
+  if (A.kind === "frog") for (const sd of [-1, 1]) { ctx.beginPath(); ctx.arc(hx + sd * r * 0.45, hy - r * 0.72, r * 0.36, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); }
+  if (A.kind === "chick") for (const k of [-1, 0, 1]) { ctx.beginPath(); ctx.ellipse(hx + k * r * 0.18, hy - r * 1.05, r * 0.1, r * 0.25, k * 0.4, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); }
+  ctx.beginPath(); ctx.arc(hx, hy, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  if (A.kind === "bear" || A.kind === "fox") { ctx.fillStyle = "#ffffffaa"; ctx.beginPath(); ctx.ellipse(hx, hy + r * 0.42, r * 0.42, r * 0.3, 0, 0, Math.PI * 2); ctx.fill(); }
+  drawFace(hx, A.kind === "frog" ? hy - r * 0.25 : hy, r, look, ooh, ink);
+  if (A.kind === "pig") { ctx.fillStyle = "#ffb3dd"; ctx.beginPath(); ctx.ellipse(hx, hy + r * 0.12, r * 0.26, r * 0.18, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); }
+  if (A.kind === "chick" || A.kind === "owl") { ctx.fillStyle = "#ff9a3c"; ctx.beginPath(); ctx.moveTo(hx - r * 0.16, hy + r * 0.12); ctx.lineTo(hx + r * 0.16, hy + r * 0.12); ctx.lineTo(hx, hy + r * (ooh ? 0.45 : 0.34)); ctx.closePath(); ctx.fill(); }
+  if (A.kind === "cat") { ctx.strokeStyle = ink; ctx.lineWidth = Math.max(1, r * 0.05); for (const sd of [-1, 1]) for (const k of [0, 1]) { ctx.beginPath(); ctx.moveTo(hx + sd * r * 0.45, hy + r * (0.25 + k * 0.12)); ctx.lineTo(hx + sd * r * 0.95, hy + r * (0.18 + k * 0.2)); ctx.stroke(); } }
+  // "ooooh" rings and cheering hearts
+  if (ooh > 0) { ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2; for (let k = 0; k < 3; k++) { const u = clamp(oohA * 1.6 - k * 0.25, 0, 1); if (u <= 0 || u >= 1) continue; ctx.globalAlpha = 1 - u; ctx.beginPath(); ctx.arc(hx + r * (0.6 + k * 0.35), hy - r * (1.2 + u * 1.2), r * (0.12 + k * 0.06), 0, Math.PI * 2); ctx.stroke(); } ctx.globalAlpha = 1; }
+  if (cheering) { const u = ca / st.cheerLen; ctx.globalAlpha = 1 - u; ctx.fillStyle = "#ff6fa8"; heart(hx - r * 0.7, hy - r * (1.3 + u * 1.5), r * 0.22); heart(hx + r * 0.8, hy - r * (1.0 + u * 1.8), r * 0.18); ctx.globalAlpha = 1; }
+}
+function heart(x, y, s) { ctx.beginPath(); ctx.moveTo(x, y + s * 0.9); ctx.bezierCurveTo(x - s * 1.6, y - s * 0.2, x - s * 0.6, y - s * 1.3, x, y - s * 0.4); ctx.bezierCurveTo(x + s * 0.6, y - s * 1.3, x + s * 1.6, y - s * 0.2, x, y + s * 0.9); ctx.fill(); }
+function drawDuck(x, y, r, now) {
+  const st = animState("duck"), ooh = (now - st.ooh) / 1000 < 1.3, ink = "#26305f";
+  ctx.lineWidth = Math.max(2, r * 0.13); ctx.strokeStyle = ink; ctx.fillStyle = "#ffe066";
+  ctx.beginPath(); ctx.ellipse(x, y, r * 1.1, r * 0.6, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.arc(x - r * 0.6, y - r * 0.85, r * 0.55, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = "#ff9a3c"; ctx.beginPath(); ctx.ellipse(x - r * 1.2, y - r * (ooh ? 0.85 : 0.75), r * 0.28, r * (ooh ? 0.2 : 0.12), 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = ink; ctx.beginPath(); ctx.arc(x - r * 0.7, y - r * (ooh ? 1.05 : 0.95), r * 0.1, 0, Math.PI * 2); ctx.fill();
+}
+function sparklerTip(x, y, r, down, t) {
+  ctx.globalCompositeOperation = "lighter";
+  const s = r * (down ? 1.3 : 0.8) * (0.85 + 0.15 * Math.sin(t * 40));
+  ctx.globalAlpha = 0.9; ctx.drawImage(sprites[8], x - s, y - s, s * 2, s * 2);
+  ctx.strokeStyle = "#fff4c2"; ctx.lineWidth = 1.5;
+  for (let i = 0; i < 6; i++) { const a = Math.random() * Math.PI * 2, d = s * rnd(0.5, 1.1); ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + Math.cos(a) * d, y + Math.sin(a) * d); ctx.stroke(); }
+  ctx.globalCompositeOperation = "source-over"; ctx.globalAlpha = 1;
+}
+/** The finger (mine or someone's) nearest to a point, in screen px, or null. */
+function nearestFinger(x, y) {
+  let best = null, bd = 1e12;
+  const consider = (px, py) => { const d = (px - x) ** 2 + (py - y) ** 2; if (d < bd) { bd = d; best = [px, py]; } };
+  if (me.ptr && performance.now() - me.lastInput < CONFIG.restAfter) consider(me.ptr.x, me.ptr.y);
+  for (const av of avatars.values()) consider(av.x, av.y);
+  return best;
+}
+
+// ── HAND HINT ───────────────────────────────────────────────────────────────────────
+// A drawn hand taps a sleeping star in the first seconds, and again after a while without a touch.
+let startedAt = 0;
+const hintOn = (now) => !ATTRACT && view.id > 0 && view.finAt === null && view.shown.includes(false) && (me.lastInput < 0 ? now - startedAt > 600 : now - me.lastInput > CONFIG.hintIdle * 1000);
+function handTarget() {
+  let best = -1, bd = 1e12;
+  view.stars.forEach(([x, y], i) => { if (view.shown[i]) return; const d = (x - 500) ** 2 + (y - 400) ** 2; if (d < bd) { bd = d; best = i; } });
+  return best;
+}
+function drawHint(now) {
+  if (!hintOn(now)) return;
+  const i = handTarget(); if (i < 0) return;
+  const [x, y] = toScreen(...view.stars[i]), u = ((now - startedAt) % 1600) / 1600, press = u < 0.5 ? smooth(u * 2) : 1 - smooth((u - 0.5) * 2), sc = clamp(L.r / 22, 0.7, 1.4);
+  if (u > 0.45 && u < 0.95) { const k = (u - 0.45) / 0.5; ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 3; ctx.globalAlpha = 1 - k; ctx.beginPath(); ctx.arc(x, y, 14 + k * 40 * sc, 0, Math.PI * 2); ctx.stroke(); ctx.globalAlpha = 1; }
+  ctx.save(); ctx.translate(x + 6 * sc, y + 8 * sc + (1 - press) * 22 * sc); ctx.rotate(-0.4); ctx.scale(sc, sc);
+  ctx.fillStyle = "#ffe0c2"; ctx.strokeStyle = "#6b4a3a"; ctx.lineWidth = 3.5; ctx.lineJoin = "round";
+  ctx.beginPath(); ctx.roundRect(-22, 34, 50, 44, 18); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.roundRect(-9, 0, 18, 50, 9); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.ellipse(-24, 52, 9, 15, -0.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.restore();
+}
+
+// ── INPUT ───────────────────────────────────────────────────────────────────────────
+// Every finger works on its own (pointerId). A touch makes a rocket at once; a drag adds sparkler bursts.
+const pointers = new Map(); // pointerId -> { x, y, lx, ly, at, moved }
+function touched(x, y) {
+  me.lastInput = performance.now();
+  me.ptr = { x, y };
+}
+/** My rocket at screen point (sx, sy): taps on the town or the lake burst just above it. */
+function launchMine(sx, sy) {
+  const [x, y] = toBox(sx, Math.min(sy, L.skyBot - 20));
+  launchRocket({ x, y, seed: newSeed(), kind: 0, c: myColour, k: skyNow().id, send: true, mine: true, human: !ATTRACT });
+}
+function sparkleMine(sx, sy) {
+  const [x, y] = toBox(sx, Math.min(sy, L.skyBot)), seed = newSeed(), k = skyNow().id;
+  sparkleAt(x, y, myColour, seed, true);
+  queueBurst(k, [Math.round(x), Math.round(y), seed, 1, myColour, 0]);
+  if (amHost) applyBurst(k, x, y, 1, !ATTRACT); else if (k === view.id) optimisticWake(x, y, CONFIG.sparkWakeDist);
+}
+cv.addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  initAudio();
+  try { cv.setPointerCapture(e.pointerId); } catch {}
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, lx: e.clientX, ly: e.clientY, at: performance.now() });
+  touched(e.clientX, e.clientY);
+  launchMine(e.clientX, e.clientY);
+});
+cv.addEventListener("pointermove", (e) => {
+  const p = pointers.get(e.pointerId);
+  if (!p) { if (e.pointerType === "mouse") touched(e.clientX, e.clientY); return; } // a mouse hovering just moves your animal
+  touched(e.clientX, e.clientY);
+  const now = performance.now();
+  if (Math.hypot(e.clientX - p.lx, e.clientY - p.ly) >= CONFIG.sparkGap && now - p.at >= CONFIG.sparkEvery) { p.lx = e.clientX; p.ly = e.clientY; p.at = now; sparkleMine(e.clientX, e.clientY); }
+});
+const release = (e) => { pointers.delete(e.pointerId); };
+for (const ev of ["pointerup", "pointercancel", "lostpointercapture"]) cv.addEventListener(ev, release);
+addEventListener("blur", () => pointers.clear());
+document.addEventListener("contextmenu", (e) => e.preventDefault());
+document.addEventListener("touchmove", (e) => e.preventDefault(), { passive: false });
+document.addEventListener("gesturestart", (e) => e.preventDefault());
+const muteBtn = $("mute");
+function showMute() { muteBtn.textContent = muted ? "🔇" : "🔊"; }
+muteBtn.addEventListener("pointerdown", (e) => {
+  e.preventDefault(); e.stopPropagation();
+  muted = !muted; showMute();
+  try { localStorage.setItem("mpa-mute", muted ? "1" : "0"); } catch {}
+  initAudio();
+  if (master) master.gain.setTargetAtTime(muted ? 0 : CONFIG.volume, ac.currentTime, 0.05);
+  if (muted) try { window.speechSynthesis && speechSynthesis.cancel(); } catch {}
+});
+muteBtn.hidden = ATTRACT; showMute();
+
+/** Publish my finger (box units) about 10 times a second, and "resting" once when I stop. */
+function publishPointer(now) {
+  if (now - me.lastP < CONFIG.pointerEvery) return;
+  const resting = !me.ptr || now - me.lastInput > CONFIG.restAfter;
+  let raw;
+  if (resting) raw = JSON.stringify({ r: 1 });
+  else { const [x, y] = toBox(me.ptr.x, me.ptr.y); raw = JSON.stringify({ x: Math.round(x), y: Math.round(y), d: pointers.size > 0 || ATTRACT ? 1 : 0 }); }
+  if (raw === me.sentP) return;
+  me.sentP = raw; me.lastP = now;
+  net.me.set("p", raw);
+}
+
+/** Two people joined at once with one colour (or a buddy has mine): the one with the higher sessionId picks a free one. */
+function fixColour() {
+  const live = new Set(livePlayers()), others = Object.entries(S.entities.players || {}).filter(([id]) => id !== net.sessionId && live.has(id));
+  const budCols = buddyList().map((b) => b.c);
+  if (!others.some(([id, p]) => p.c !== undefined && colIdx(p.c) === myColour && id < net.sessionId) && !budCols.includes(myColour)) return;
+  const taken = new Set([...others.map(([, p]) => colIdx(p.c)), ...budCols]), free = [0, 1, 2, 3, 4, 5, 6, 7].find((c) => !taken.has(c));
+  if (free !== undefined && free !== myColour) { myColour = free; net.me.set("c", free); }
+}
+
+// ── HUD ─────────────────────────────────────────────────────────────────────────────
+let dropped = false; // true while the connection is down
+function hud() {
+  if (ATTRACT) { $("net").textContent = ""; return; }
+  const n = livePlayers().length;
+  $("net").textContent = net.offline ? "Offline: playing with bots" : dropped ? "Reconnecting…" : `Online · ${n} player${n === 1 ? "" : "s"}${amHost ? " · you run the buddies" : ""}`;
+}
+
+// ── ATTRACT ─────────────────────────────────────────────────────────────────────────
+// The preview: my animal flies from star to star, tapping, with now and then a sparkler swoop.
+const auto = { nextAt: 400, from: null, to: null, startAt: 0, dur: 300, swoop: false };
+function autopilot(now) {
+  if (!me.ptr) me.ptr = { x: L.W * 0.5, y: L.H * 0.4 };
+  me.lastInput = now;
+  if (auto.to) {
+    const u = clamp((now - auto.startAt) / auto.dur, 0, 1), e = smooth(u);
+    const x = lerp(auto.from[0], auto.to[0], e), y = Math.max(L.skyTop + L.r * 3, lerp(auto.from[1], auto.to[1], e) - (auto.swoop ? Math.sin(u * Math.PI) * L.H * 0.12 : 0));
+    if (auto.swoop && Math.hypot(x - me.ptr.x, y - me.ptr.y) > CONFIG.sparkGap) { me.ptr = { x, y }; sparkleMine(x, y); } else if (!auto.swoop) me.ptr = { x, y };
+    if (u >= 1) { if (!auto.swoop) launchMine(auto.to[0], auto.to[1]); auto.to = null; auto.nextAt = now + rnd(250, 500); }
+    return;
+  }
+  if (now < auto.nextAt || skyNow().fin) return;
+  const sleeping = view.stars.map((s, i) => (view.shown[i] ? null : s)).filter(Boolean), vb = visibleBox();
+  auto.swoop = Math.random() < 0.25;
+  const target = !auto.swoop && sleeping.length ? sleeping[Math.floor(Math.random() * sleeping.length)] : [rnd(vb.x0, vb.x1), rnd(vb.y0, vb.y1)];
+  auto.from = [me.ptr.x, me.ptr.y]; auto.to = toScreen(target[0] + rnd(-30, 30), target[1] + rnd(-30, 30)); auto.startAt = now; auto.dur = auto.swoop ? 800 : rnd(280, 420);
+}
+
+// ── MAIN LOOP ───────────────────────────────────────────────────────────────────────
+let last = performance.now(), lastHb = 0, lastHud = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  const t0 = performance.now(); // not `now`: the first frame after a freeze can be stamped from before it ended
+  if (frameAt && t0 - frameAt > 1000) { wokeAt = t0; host.adopted = false; } // woke from a stall: drop my host copy, adopt state again (see isHost)
+  frameAt = t0;
+  const dt = Math.max(0, Math.min(0.05, (now - last) / 1000)); last = now; // the first frame can be stamped before `last`
+  if (t0 - lastHb > 1000) { lastHb = t0; net.me.set("hb", Date.now()); fixColour(); }
+  amHost = isHost();
+  if (amHost) hostTick(t0); else host.adopted = false;
+  if (ATTRACT) autopilot(t0);
+  updateView(t0);
+  simulate(dt, t0);
+  flushFw(t0);
+  publishPointer(t0);
+  draw(t0, dt);
+  if (t0 - lastHud > 300) { lastHud = t0; hud(); }
+}
+
+(async function start() {
+  fit();
+  net = await connect();
+  net.onState((st) => { S = st; });
+  net.on("fw", onFw);
+  net.onDisconnect(() => { dropped = true; $("net").textContent = "Reconnecting…"; });
+  net.onReconnect(() => { dropped = false; });
+  const taken = new Set([...Object.entries(S.entities.players || {}).filter(([id]) => id !== net.sessionId).map(([, p]) => colIdx(p.c)), ...(parse(S.shared.bud, []) || []).map((b) => colIdx(b.c))]);
+  myColour = [0, 1, 2, 3, 4, 5, 6, 7].find((c) => !taken.has(c)) ?? Math.floor(Math.random() * 8);
+  net.me.set({ c: myColour, hb: Date.now() });
+  startedAt = performance.now();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
